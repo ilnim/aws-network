@@ -1,0 +1,371 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Network Performance Testing Lab - Two EC2 instances in different AZs'
+
+Parameters:
+  EnvironmentName:
+    Description: An environment name that is prefixed to resource names
+    Type: String
+    Default: NetworkPerfLab
+
+  InstanceType:
+    Description: EC2 instance type for network performance testing
+    Type: String
+    Default: t3.medium
+    AllowedValues:
+      - t3.medium
+      - t3.large
+      - c5n.large
+      - c5n.xlarge
+      - m5n.large
+      - m5n.xlarge
+    ConstraintDescription: Must be a valid EC2 instance type with enhanced networking
+
+  KeyName:
+    Description: (Optional) Name of an existing EC2 KeyPair to enable SSH access. Leave blank to use Session Manager only.
+    Type: String
+    Default: ""
+
+  SSHLocation:
+    Description: The IP address range that can be used to SSH to the EC2 instances (only used if KeyName is provided)
+    Type: String
+    MinLength: 9
+    MaxLength: 18
+    Default: 0.0.0.0/0
+    AllowedPattern: (\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})
+    ConstraintDescription: Must be a valid IP CIDR range of the form x.x.x.x/x
+
+Conditions:
+  HasKeyName: !Not [!Equals [!Ref KeyName, ""]]
+
+Resources:
+  # IAM Role for EC2 instances to use Session Manager
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-EC2-Role
+
+  # Instance Profile for EC2 instances
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  # VPC Configuration
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-VPC
+
+  # Internet Gateway
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-IGW
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref VPC
+
+  # Public Subnets in different AZs
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName} Public Subnet (AZ1)
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.0.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName} Public Subnet (AZ2)
+
+  # Route Table
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName} Public Routes
+
+  DefaultPublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet1
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet2
+
+  # Security Group for Network Performance Testing
+  NetworkPerfSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${EnvironmentName}-NetworkPerf-SG
+      GroupDescription: Security group for network performance testing
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          CidrIp: 10.0.0.0/16
+          Description: ICMP within VPC
+        - IpProtocol: tcp
+          FromPort: 5001
+          ToPort: 5001
+          CidrIp: 10.0.0.0/16
+          Description: iperf3 server port
+        - IpProtocol: udp
+          FromPort: 5001
+          ToPort: 5001
+          CidrIp: 10.0.0.0/16
+          Description: iperf3 UDP server port
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-NetworkPerf-SG
+
+  # SSH access rule (only created if KeyName is provided)
+  SSHSecurityGroupRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasKeyName
+    Properties:
+      GroupId: !Ref NetworkPerfSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref SSHLocation
+      Description: SSH access
+
+  # Self-referencing security group rule (created separately to avoid circular dependency)
+  SecurityGroupSelfReference:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref NetworkPerfSecurityGroup
+      IpProtocol: tcp
+      FromPort: 0
+      ToPort: 65535
+      SourceSecurityGroupId: !Ref NetworkPerfSecurityGroup
+      Description: All TCP traffic within security group
+
+  # Server Instance (AZ1)
+  ServerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}'
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref NetworkPerfSecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y iperf3 htop tcpdump
+          
+          # Install additional network tools
+          yum install -y net-tools traceroute nmap-ncat
+          
+          # Create a simple script to start iperf3 server
+          cat > /home/ec2-user/start-server.sh << 'EOF'
+          #!/bin/bash
+          echo "Starting iperf3 server on port 5001..."
+          iperf3 -s -p 5001
+          EOF
+          chmod +x /home/ec2-user/start-server.sh
+          
+          # Create network performance test script
+          cat > /home/ec2-user/network-tests.sh << 'EOF'
+          #!/bin/bash
+          echo "=== Network Performance Test Scripts ==="
+          echo "1. Start iperf3 server: ./start-server.sh"
+          echo "2. Test to client: iperf3 -c CLIENT_IP -t 30"
+          echo "3. UDP test: iperf3 -c CLIENT_IP -u -b 1G -t 30"
+          echo "4. Ping test: ping CLIENT_IP"
+          echo "5. Traceroute: traceroute CLIENT_IP"
+          EOF
+          chmod +x /home/ec2-user/network-tests.sh
+          
+          # Create Session Manager connection info
+          cat > /home/ec2-user/connection-info.txt << 'EOF'
+          === Connection Methods ===
+          1. AWS Session Manager (Recommended):
+             - Go to EC2 Console -> Select instance -> Connect -> Session Manager
+             - Or use AWS CLI: aws ssm start-session --target INSTANCE_ID
+          
+          2. SSH (if key pair was provided):
+             - ssh -i your-key.pem ec2-user@PUBLIC_IP
+          EOF
+          
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-Server-AZ1
+        - Key: Role
+          Value: Server
+
+  # Client Instance (AZ2)
+  ClientInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}'
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId: !Ref PublicSubnet2
+      SecurityGroupIds:
+        - !Ref NetworkPerfSecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y iperf3 htop tcpdump
+          
+          # Install additional network tools
+          yum install -y net-tools traceroute nmap-ncat
+          
+          # Create client test scripts
+          cat > /home/ec2-user/test-server.sh << 'EOF'
+          #!/bin/bash
+          SERVER_IP=${ServerInstance.PrivateIp}
+          echo "Testing connection to server at $SERVER_IP"
+          echo "=== TCP Throughput Test ==="
+          iperf3 -c $SERVER_IP -p 5001 -t 30
+          echo ""
+          echo "=== UDP Throughput Test ==="
+          iperf3 -c $SERVER_IP -p 5001 -u -b 1G -t 30
+          echo ""
+          echo "=== Ping Latency Test ==="
+          ping -c 10 $SERVER_IP
+          EOF
+          chmod +x /home/ec2-user/test-server.sh
+          
+          # Create network performance test script
+          cat > /home/ec2-user/network-tests.sh << 'EOF'
+          #!/bash
+          echo "=== Network Performance Test Scripts ==="
+          echo "1. Test server performance: ./test-server.sh"
+          echo "2. Manual iperf3 TCP: iperf3 -c SERVER_IP -t 30"
+          echo "3. Manual iperf3 UDP: iperf3 -c SERVER_IP -u -b 1G -t 30"
+          echo "4. Ping test: ping SERVER_IP"
+          echo "5. Traceroute: traceroute SERVER_IP"
+          EOF
+          chmod +x /home/ec2-user/network-tests.sh
+          
+          # Create Session Manager connection info
+          cat > /home/ec2-user/connection-info.txt << 'EOF'
+          === Connection Methods ===
+          1. AWS Session Manager (Recommended):
+             - Go to EC2 Console -> Select instance -> Connect -> Session Manager
+             - Or use AWS CLI: aws ssm start-session --target INSTANCE_ID
+          
+          2. SSH (if key pair was provided):
+             - ssh -i your-key.pem ec2-user@PUBLIC_IP
+          EOF
+          
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-Client-AZ2
+        - Key: Role
+          Value: Client
+
+Outputs:
+  VPCId:
+    Description: ID of the VPC
+    Value: !Ref VPC
+
+  ServerInstanceId:
+    Description: Instance ID of the server
+    Value: !Ref ServerInstance
+
+  ClientInstanceId:
+    Description: Instance ID of the client
+    Value: !Ref ClientInstance
+
+  ServerPublicIP:
+    Description: Public IP address of the server instance
+    Value: !GetAtt ServerInstance.PublicIp
+
+  ClientPublicIP:
+    Description: Public IP address of the client instance
+    Value: !GetAtt ClientInstance.PublicIp
+
+  ServerPrivateIP:
+    Description: Private IP address of the server instance
+    Value: !GetAtt ServerInstance.PrivateIp
+
+  ClientPrivateIP:
+    Description: Private IP address of the client instance
+    Value: !GetAtt ClientInstance.PrivateIp
+
+  ServerAvailabilityZone:
+    Description: Availability Zone of the server instance
+    Value: !GetAtt ServerInstance.AvailabilityZone
+
+  ClientAvailabilityZone:
+    Description: Availability Zone of the client instance
+    Value: !GetAtt ClientInstance.AvailabilityZone
+
+  SessionManagerConnectionServer:
+    Description: Connect to server using Session Manager
+    Value: !Sub 'Go to EC2 Console -> Select ${ServerInstance} -> Connect -> Session Manager'
+
+  SessionManagerConnectionClient:
+    Description: Connect to client using Session Manager
+    Value: !Sub 'Go to EC2 Console -> Select ${ClientInstance} -> Connect -> Session Manager'
+
+  SSHCommandServer:
+    Condition: HasKeyName
+    Description: SSH command to connect to the server instance
+    Value: !Sub 'ssh -i your-key.pem ec2-user@${ServerInstance.PublicIp}'
+
+  SSHCommandClient:
+    Condition: HasKeyName
+    Description: SSH command to connect to the client instance
+    Value: !Sub 'ssh -i your-key.pem ec2-user@${ClientInstance.PublicIp}'
