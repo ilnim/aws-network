@@ -1,0 +1,583 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Placement Group Network Performance Lab - Compare normal vs cluster placement group performance'
+
+Parameters:
+  EnvironmentName:
+    Description: An environment name that is prefixed to resource names
+    Type: String
+    Default: PlacementGroupLab
+
+  InstanceType:
+    Description: EC2 instance type for network performance testing (must support enhanced networking)
+    Type: String
+    Default: c5n.large
+    AllowedValues:
+      - c5n.large
+      - c5n.xlarge
+      - c5n.2xlarge
+      - c5n.4xlarge
+      - m5n.large
+      - m5n.xlarge
+      - m5n.2xlarge
+      - r5n.large
+      - r5n.xlarge
+    ConstraintDescription: Must be a network-optimized instance type that supports enhanced networking
+
+  KeyName:
+    Description: (Optional) Name of an existing EC2 KeyPair to enable SSH access. Leave blank to use Session Manager only.
+    Type: String
+    Default: ""
+
+  SSHLocation:
+    Description: The IP address range that can be used to SSH to the EC2 instances (only used if KeyName is provided)
+    Type: String
+    MinLength: 9
+    MaxLength: 18
+    Default: 0.0.0.0/0
+    AllowedPattern: (\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})
+    ConstraintDescription: Must be a valid IP CIDR range of the form x.x.x.x/x
+
+Conditions:
+  HasKeyName: !Not [!Equals [!Ref KeyName, ""]]
+
+Resources:
+  # IAM Role for EC2 instances to use Session Manager
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-EC2-Role
+
+  # Instance Profile for EC2 instances
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  # VPC Configuration
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-VPC
+
+  # Internet Gateway
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-IGW
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref VPC
+
+  # Public Subnet (single AZ for placement group)
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName} Public Subnet (AZ1)
+
+  # Route Table
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName} Public Routes
+
+  DefaultPublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet
+
+  # Security Group for Network Performance Testing
+  NetworkPerfSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${EnvironmentName}-NetworkPerf-SG
+      GroupDescription: Security group for placement group network performance testing
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          CidrIp: 10.0.0.0/16
+          Description: ICMP within VPC
+        - IpProtocol: tcp
+          FromPort: 5001
+          ToPort: 5010
+          CidrIp: 10.0.0.0/16
+          Description: iperf3 server ports
+        - IpProtocol: udp
+          FromPort: 5001
+          ToPort: 5010
+          CidrIp: 10.0.0.0/16
+          Description: iperf3 UDP server ports
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-NetworkPerf-SG
+
+  # SSH access rule (only created if KeyName is provided)
+  SSHSecurityGroupRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasKeyName
+    Properties:
+      GroupId: !Ref NetworkPerfSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref SSHLocation
+      Description: SSH access
+
+  # Self-referencing security group rule
+  SecurityGroupSelfReference:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref NetworkPerfSecurityGroup
+      IpProtocol: tcp
+      FromPort: 0
+      ToPort: 65535
+      SourceSecurityGroupId: !Ref NetworkPerfSecurityGroup
+      Description: All TCP traffic within security group
+
+  # Cluster Placement Group
+  ClusterPlacementGroup:
+    Type: AWS::EC2::PlacementGroup
+    Properties:
+      GroupName: !Sub ${EnvironmentName}-cluster-pg
+      Strategy: cluster
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-cluster-placement-group
+
+  # Normal Instance 1 (No Placement Group)
+  NormalInstance1:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}'
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref NetworkPerfSecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y iperf3 htop tcpdump sysstat net-tools
+          
+          # Create iperf3 server script
+          cat > /home/ec2-user/start-server.sh << 'EOF'
+          #!/bin/bash
+          echo "Starting iperf3 server on port 5001..."
+          iperf3 -s -p 5001
+          EOF
+          chmod +x /home/ec2-user/start-server.sh
+          
+          # Create test script template (user will need to provide IP)
+          cat > /home/ec2-user/test-performance.sh << 'EOF'
+          #!/bin/bash
+          TARGET_IP=$1
+          TEST_TYPE=$2
+          
+          if [ -z "$TARGET_IP" ] || [ -z "$TEST_TYPE" ]; then
+              echo "Usage: $0 <target_ip> <test_type>"
+              echo "Example: $0 10.0.1.100 normal-to-normal"
+              echo "Example: $0 10.0.1.200 normal-to-cluster"
+              exit 1
+          fi
+          
+          echo "Testing $TEST_TYPE Performance"
+          echo "Source: $(hostname -I | awk '{print $1}')"
+          echo "Target: $TARGET_IP"
+          echo ""
+          echo "=== TCP Throughput Test ==="
+          iperf3 -c $TARGET_IP -t 30 -p 5001
+          echo ""
+          echo "=== Multi-stream TCP Test ==="
+          iperf3 -c $TARGET_IP -t 30 -P 4 -p 5001
+          echo ""
+          echo "=== UDP Throughput Test ==="
+          iperf3 -c $TARGET_IP -u -b 10G -t 30 -p 5001
+          echo ""
+          echo "=== Ping Latency Test ==="
+          ping -c 20 $TARGET_IP
+          EOF
+          chmod +x /home/ec2-user/test-performance.sh
+          
+          # Create network performance test script
+          cat > /home/ec2-user/network-tests.sh << 'EOF'
+          #!/bin/bash
+          echo "=== Placement Group Performance Test Scripts ==="
+          echo "1. Start iperf3 server: ./start-server.sh"
+          echo "2. Test performance: ./test-performance.sh <target_ip> <test_type>"
+          echo ""
+          echo "Usage Examples:"
+          echo "./test-performance.sh NORMAL_INSTANCE_2_IP normal-to-normal"
+          echo "./test-performance.sh CLUSTER_INSTANCE_1_IP normal-to-cluster"
+          echo ""
+          echo "Instance Type: Normal Instance 1"
+          echo "This Instance IP: $(hostname -I | awk '{print $1}')"
+          echo ""
+          echo "Check CloudFormation outputs for other instance IPs"
+          EOF
+          chmod +x /home/ec2-user/network-tests.sh
+          
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-Normal-Instance-1
+        - Key: Type
+          Value: Normal
+        - Key: PlacementGroup
+          Value: None
+
+  # Normal Instance 2 (No Placement Group)
+  NormalInstance2:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}'
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref NetworkPerfSecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y iperf3 htop tcpdump sysstat net-tools
+          
+          # Create iperf3 server script
+          cat > /home/ec2-user/start-server.sh << 'EOF'
+          #!/bin/bash
+          echo "Starting iperf3 server on port 5001..."
+          iperf3 -s -p 5001
+          EOF
+          chmod +x /home/ec2-user/start-server.sh
+          
+          # Create test script template (user will need to provide IP)
+          cat > /home/ec2-user/test-performance.sh << 'EOF'
+          #!/bin/bash
+          TARGET_IP=$1
+          TEST_TYPE=$2
+          
+          if [ -z "$TARGET_IP" ] || [ -z "$TEST_TYPE" ]; then
+              echo "Usage: $0 <target_ip> <test_type>"
+              echo "Example: $0 10.0.1.100 normal-to-normal"
+              echo "Example: $0 10.0.1.200 normal-to-cluster"
+              exit 1
+          fi
+          
+          echo "Testing $TEST_TYPE Performance"
+          echo "Source: $(hostname -I | awk '{print $1}')"
+          echo "Target: $TARGET_IP"
+          echo ""
+          echo "=== TCP Throughput Test ==="
+          iperf3 -c $TARGET_IP -t 30 -p 5001
+          echo ""
+          echo "=== Multi-stream TCP Test ==="
+          iperf3 -c $TARGET_IP -t 30 -P 4 -p 5001
+          echo ""
+          echo "=== UDP Throughput Test ==="
+          iperf3 -c $TARGET_IP -u -b 10G -t 30 -p 5001
+          echo ""
+          echo "=== Ping Latency Test ==="
+          ping -c 20 $TARGET_IP
+          EOF
+          chmod +x /home/ec2-user/test-performance.sh
+          
+          # Create network performance test script
+          cat > /home/ec2-user/network-tests.sh << 'EOF'
+          #!/bin/bash
+          echo "=== Placement Group Performance Test Scripts ==="
+          echo "1. Start iperf3 server: ./start-server.sh"
+          echo "2. Test performance: ./test-performance.sh <target_ip> <test_type>"
+          echo ""
+          echo "Usage Examples:"
+          echo "./test-performance.sh NORMAL_INSTANCE_1_IP normal-to-normal"
+          echo "./test-performance.sh CLUSTER_INSTANCE_1_IP normal-to-cluster"
+          echo ""
+          echo "Instance Type: Normal Instance 2"
+          echo "This Instance IP: $(hostname -I | awk '{print $1}')"
+          echo ""
+          echo "Check CloudFormation outputs for other instance IPs"
+          EOF
+          chmod +x /home/ec2-user/network-tests.sh
+          
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-Normal-Instance-2
+        - Key: Type
+          Value: Normal
+        - Key: PlacementGroup
+          Value: None
+
+  # Cluster Instance 1 (In Placement Group)
+  ClusterInstance1:
+    Type: AWS::EC2::Instance
+    DependsOn: ClusterPlacementGroup
+    Properties:
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}'
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref NetworkPerfSecurityGroup
+      PlacementGroupName: !Ref ClusterPlacementGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y iperf3 htop tcpdump sysstat net-tools
+          
+          # Create iperf3 server script
+          cat > /home/ec2-user/start-server.sh << 'EOF'
+          #!/bin/bash
+          echo "Starting iperf3 server on port 5001..."
+          iperf3 -s -p 5001
+          EOF
+          chmod +x /home/ec2-user/start-server.sh
+          
+          # Create test script template (user will need to provide IP)
+          cat > /home/ec2-user/test-performance.sh << 'EOF'
+          #!/bin/bash
+          TARGET_IP=$1
+          TEST_TYPE=$2
+          
+          if [ -z "$TARGET_IP" ] || [ -z "$TEST_TYPE" ]; then
+              echo "Usage: $0 <target_ip> <test_type>"
+              echo "Example: $0 10.0.1.100 cluster-to-normal"
+              echo "Example: $0 10.0.1.200 cluster-to-cluster"
+              exit 1
+          fi
+          
+          echo "Testing $TEST_TYPE Performance"
+          echo "Source: $(hostname -I | awk '{print $1}')"
+          echo "Target: $TARGET_IP"
+          echo ""
+          echo "=== TCP Throughput Test ==="
+          iperf3 -c $TARGET_IP -t 30 -p 5001
+          echo ""
+          echo "=== Multi-stream TCP Test ==="
+          iperf3 -c $TARGET_IP -t 30 -P 4 -p 5001
+          echo ""
+          echo "=== UDP Throughput Test ==="
+          iperf3 -c $TARGET_IP -u -b 10G -t 30 -p 5001
+          echo ""
+          echo "=== Ping Latency Test ==="
+          ping -c 20 $TARGET_IP
+          EOF
+          chmod +x /home/ec2-user/test-performance.sh
+          
+          # Create network performance test script
+          cat > /home/ec2-user/network-tests.sh << 'EOF'
+          #!/bin/bash
+          echo "=== Placement Group Performance Test Scripts ==="
+          echo "1. Start iperf3 server: ./start-server.sh"
+          echo "2. Test performance: ./test-performance.sh <target_ip> <test_type>"
+          echo ""
+          echo "Usage Examples:"
+          echo "./test-performance.sh CLUSTER_INSTANCE_2_IP cluster-to-cluster"
+          echo "./test-performance.sh NORMAL_INSTANCE_1_IP cluster-to-normal"
+          echo ""
+          echo "Instance Type: Cluster Instance 1"
+          echo "This Instance IP: $(hostname -I | awk '{print $1}')"
+          echo "Placement Group: ${ClusterPlacementGroup}"
+          echo ""
+          echo "Check CloudFormation outputs for other instance IPs"
+          EOF
+          chmod +x /home/ec2-user/network-tests.sh
+          
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-Cluster-Instance-1
+        - Key: Type
+          Value: Cluster
+        - Key: PlacementGroup
+          Value: !Ref ClusterPlacementGroup
+
+  # Cluster Instance 2 (In Placement Group)
+  ClusterInstance2:
+    Type: AWS::EC2::Instance
+    DependsOn: ClusterPlacementGroup
+    Properties:
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}'
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref NetworkPerfSecurityGroup
+      PlacementGroupName: !Ref ClusterPlacementGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y iperf3 htop tcpdump sysstat net-tools
+          
+          # Create iperf3 server script
+          cat > /home/ec2-user/start-server.sh << 'EOF'
+          #!/bin/bash
+          echo "Starting iperf3 server on port 5001..."
+          iperf3 -s -p 5001
+          EOF
+          chmod +x /home/ec2-user/start-server.sh
+          
+          # Create test script template (user will need to provide IP)
+          cat > /home/ec2-user/test-performance.sh << 'EOF'
+          #!/bin/bash
+          TARGET_IP=$1
+          TEST_TYPE=$2
+          
+          if [ -z "$TARGET_IP" ] || [ -z "$TEST_TYPE" ]; then
+              echo "Usage: $0 <target_ip> <test_type>"
+              echo "Example: $0 10.0.1.100 cluster-to-normal"
+              echo "Example: $0 10.0.1.200 cluster-to-cluster"
+              exit 1
+          fi
+          
+          echo "Testing $TEST_TYPE Performance"
+          echo "Source: $(hostname -I | awk '{print $1}')"
+          echo "Target: $TARGET_IP"
+          echo ""
+          echo "=== TCP Throughput Test ==="
+          iperf3 -c $TARGET_IP -t 30 -p 5001
+          echo ""
+          echo "=== Multi-stream TCP Test ==="
+          iperf3 -c $TARGET_IP -t 30 -P 4 -p 5001
+          echo ""
+          echo "=== UDP Throughput Test ==="
+          iperf3 -c $TARGET_IP -u -b 10G -t 30 -p 5001
+          echo ""
+          echo "=== Ping Latency Test ==="
+          ping -c 20 $TARGET_IP
+          EOF
+          chmod +x /home/ec2-user/test-performance.sh
+          
+          # Create network performance test script
+          cat > /home/ec2-user/network-tests.sh << 'EOF'
+          #!/bin/bash
+          echo "=== Placement Group Performance Test Scripts ==="
+          echo "1. Start iperf3 server: ./start-server.sh"
+          echo "2. Test performance: ./test-performance.sh <target_ip> <test_type>"
+          echo ""
+          echo "Usage Examples:"
+          echo "./test-performance.sh CLUSTER_INSTANCE_1_IP cluster-to-cluster"
+          echo "./test-performance.sh NORMAL_INSTANCE_1_IP cluster-to-normal"
+          echo ""
+          echo "Instance Type: Cluster Instance 2"
+          echo "This Instance IP: $(hostname -I | awk '{print $1}')"
+          echo "Placement Group: ${ClusterPlacementGroup}"
+          echo ""
+          echo "Check CloudFormation outputs for other instance IPs"
+          EOF
+          chmod +x /home/ec2-user/network-tests.sh
+          
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-Cluster-Instance-2
+        - Key: Type
+          Value: Cluster
+        - Key: PlacementGroup
+          Value: !Ref ClusterPlacementGroup
+
+Outputs:
+  VPCId:
+    Description: ID of the VPC
+    Value: !Ref VPC
+
+  PlacementGroupName:
+    Description: Name of the cluster placement group
+    Value: !Ref ClusterPlacementGroup
+
+  # Normal Instances
+  NormalInstance1Id:
+    Description: Instance ID of Normal Instance 1
+    Value: !Ref NormalInstance1
+
+  NormalInstance2Id:
+    Description: Instance ID of Normal Instance 2
+    Value: !Ref NormalInstance2
+
+  NormalInstance1PrivateIP:
+    Description: Private IP of Normal Instance 1
+    Value: !GetAtt NormalInstance1.PrivateIp
+
+  NormalInstance2PrivateIP:
+    Description: Private IP of Normal Instance 2
+    Value: !GetAtt NormalInstance2.PrivateIp
+
+  # Cluster Instances
+  ClusterInstance1Id:
+    Description: Instance ID of Cluster Instance 1
+    Value: !Ref ClusterInstance1
+
+  ClusterInstance2Id:
+    Description: Instance ID of Cluster Instance 2
+    Value: !Ref ClusterInstance2
+
+  ClusterInstance1PrivateIP:
+    Description: Private IP of Cluster Instance 1
+    Value: !GetAtt ClusterInstance1.PrivateIp
+
+  ClusterInstance2PrivateIP:
+    Description: Private IP of Cluster Instance 2
+    Value: !GetAtt ClusterInstance2.PrivateIp
+
+  # Testing Instructions
+  TestingInstructions:
+    Description: How to run performance comparison tests
+    Value: 'Use: ./test-performance.sh <target_ip> <test_type> - Get IPs from outputs above'
+
+  SessionManagerConnections:
+    Description: Connect to instances using Session Manager
+    Value: 'Go to EC2 Console -> Select instance -> Connect -> Session Manager'
+
+  TestingExamples:
+    Description: Example test commands using the output IPs
+    Value: !Sub 
+      - 'Normal-to-Normal: ./test-performance.sh ${NormalIP2} normal-to-normal | Cluster-to-Cluster: ./test-performance.sh ${ClusterIP2} cluster-to-cluster'
+      - NormalIP2: !GetAtt NormalInstance2.PrivateIp
+        ClusterIP2: !GetAtt ClusterInstance2.PrivateIp
